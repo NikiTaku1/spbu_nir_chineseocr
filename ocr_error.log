@@ -1,0 +1,9 @@
+
+============================================================
+2026-10-06 20:05:03.280769
+[OCR текста]
+Traceback (most recent call last):
+  File "D:\uni\aaa_nir\code\main_app_v2.51.py", line 487, in run
+    segments = self._segment_line(
+AttributeError: 'OCRWorker' object has no attribute '_segment_line'
+

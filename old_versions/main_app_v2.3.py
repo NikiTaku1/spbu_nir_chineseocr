@@ -1,0 +1,1073 @@
+"""
+Chinese Character Recognition App
+==================================
+Models used:
+  - PaddleOCR 3.7 / PP-OCRv6 (ch) — detection + recognition for printed & handwritten Chinese
+  - pypinyin                      — pinyin / tone lookup (offline)
+  - torchvision EfficientNet-B0   — deep feature extraction for handwriting comparison (1280-d)
+
+Install dependencies:
+    pip install "paddlepaddle>=3.7" "paddleocr>=3.7" pypinyin torch torchvision pillow numpy opencv-python PyQt6
+
+Notes on the PaddleOCR 3.x / PP-OCRv6 API:
+  - The old `PaddleOCR(use_angle_cls=..., show_log=...)` + `.ocr(path, cls=True)` API
+    (PaddleOCR 2.x) has been replaced by `PaddleOCR(use_textline_orientation=...)` +
+    `.predict(path)`.
+  - `.predict()` returns a list of Result objects (one per image/page). Each behaves like
+    a dict with keys such as 'rec_texts', 'rec_scores', 'rec_boxes' (axis-aligned
+    [x1, y1, x2, y2] boxes per recognized text line).
+"""
+
+import sys
+import os
+import math
+import unicodedata
+import traceback
+
+# ── Подавляем C++ логи PaddlePaddle ──
+os.environ["GLOG_minloglevel"] = "3"
+
+import numpy as np
+import cv2
+from PIL import Image
+
+from PyQt6.QtWidgets import (
+    QApplication, QWidget, QVBoxLayout, QHBoxLayout,
+    QPushButton, QLabel, QFileDialog, QTabWidget,
+    QTextEdit, QScrollArea, QGridLayout,
+    QListWidget, QFrame, QProgressBar, QSizePolicy,
+    QListWidgetItem,
+)
+from PyQt6.QtGui import QPixmap, QFont, QImage, QColor
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QMutex
+
+# ─────────────────────────────────────────────
+#  ERROR LOGGING
+# ─────────────────────────────────────────────
+
+_LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ocr_error.log")
+
+def _write_log(text: str):
+    """Append error text to ocr_error.log next to the script."""
+    try:
+        import datetime
+        with open(_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(f"\n{'='*60}\n")
+            f.write(f"{datetime.datetime.now()}\n")
+            f.write(text)
+            f.write("\n")
+    except Exception:
+        pass
+
+
+def _report_error(context: str, tb: str) -> str:
+    """
+    Full tracebacks go to the terminal (stderr) and to ocr_error.log next to
+    the script. The GUI only ever sees a short one-line summary, so the app
+    window never gets clipped/unreadable error dumps.
+
+    Returns the short message meant for GUI labels.
+    """
+    print(f"\n[{context}] Ошибка:\n{tb}", file=sys.stderr)
+    _write_log(f"[{context}]\n{tb}")
+
+    # Last non-empty line of the traceback is normally "ExceptionType: message"
+    last_line = next(
+        (line for line in reversed(tb.strip().splitlines()) if line.strip()),
+        "Неизвестная ошибка",
+    )
+    return f"❌ {context}: {last_line} (полный текст — в терминале и ocr_error.log)"
+
+
+
+# Size of character buttons on the "Фото текста" tab
+BTN_SIZE = 44
+BTN_FONT = 14
+
+
+def is_cjk(ch: str) -> bool:
+    return '\u4e00' <= ch <= '\u9fff'
+
+
+def is_punct(ch: str) -> bool:
+    """Punctuation (ASCII and CJK / fullwidth): . , ! ? 。 ， 、 「」 …"""
+    return unicodedata.category(ch).startswith('P')
+
+
+def is_wanted_char(ch: str) -> bool:
+    """CJK ideographs, digits, letters and punctuation. Whitespace is dropped."""
+    if ch.isspace():
+        return False
+    return is_cjk(ch) or ch.isalnum() or is_punct(ch)
+
+
+def char_weight(ch: str) -> int:
+    """Relative glyph width: wide (CJK / fullwidth) = 2, narrow (digits, Latin, . ,) = 1."""
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def char_kind(ch: str) -> str:
+    if is_cjk(ch):
+        return "Иероглиф"
+    if ch.isdigit():
+        return "Цифра"
+    if ch.isalpha():
+        return "Буква"
+    if is_punct(ch):
+        return "Знак препинания"
+    return "Символ"
+
+
+def char_meaning(ch: str) -> str:
+    """Return a short English gloss for a CJK character (or a type for other chars)."""
+    if not is_cjk(ch):
+        name = unicodedata.name(ch, "")
+        return f"{char_kind(ch)}" + (f" ({name})" if name else "")
+    #if ch in MINI_DICT:
+    #    return MINI_DICT[ch]
+    # Try hanzipy if installed
+    try:
+        from hanzipy.decomposer import HanziDecomposer
+        decomposer = HanziDecomposer()
+        result = decomposer.decompose(ch, 1)
+        if result and result.get("meaning"):
+            return result["meaning"]
+    except Exception:
+        pass
+    # Unicode name fallback
+    try:
+        name = unicodedata.name(ch, "")
+        if name.startswith("CJK UNIFIED IDEOGRAPH"):
+            return "(definition will be added later)"
+        return name
+    except Exception:
+        return "(unknown)"
+
+
+# ─────────────────────────────────────────────
+#  BACKGROUND WORKERS
+# ─────────────────────────────────────────────
+
+class ModelLoader(QThread):
+    """Loads PaddleOCR and EfficientNet-B0 in a background thread."""
+    progress = pyqtSignal(str)
+    finished = pyqtSignal(object, object)   # ocr_reader, feature_extractor
+    error = pyqtSignal(str)
+
+    def run(self):
+        try:
+            self.progress.emit("Загрузка PaddleOCR (PP-OCRv6)")
+            import logging
+            logging.getLogger("ppocr").setLevel(logging.ERROR)
+            from paddleocr import PaddleOCR
+            # PaddleOCR 3.x / PP-OCRv6: use_angle_cls -> use_textline_orientation,
+            # show_log was removed (use the logging module instead).
+            #
+            # enable_mkldnn=False works around a known PaddlePaddle 3.3.x CPU bug:
+            # NotImplementedError: ConvertPirAttribute2RuntimeAttribute not support
+            # [pir::ArrayAttribute<pir::DoubleAttribute>]. It's a break between the
+            # oneDNN/PIR backend and the PP-OCRv6 detection model's conv ops on CPU —
+            # see https://github.com/PaddlePaddle/PaddleOCR/issues/18162 and
+            # https://github.com/PaddlePaddle/Paddle/issues/77340. Not needed if you
+            # run on GPU (device="gpu").
+            reader = PaddleOCR(
+                lang="ch",
+                ocr_version="PP-OCRv6",
+                use_textline_orientation=True,
+                use_doc_orientation_classify=False,
+                use_doc_unwarping=False,
+                enable_mkldnn=False,
+            )
+
+            self.progress.emit("Загрузка EfficientNet-B0")
+            import torch
+            import torchvision.models as models
+            import torchvision.transforms as T
+
+            efficientnet = models.efficientnet_b0(
+                weights=models.EfficientNet_B0_Weights.DEFAULT
+            )
+            efficientnet.classifier = torch.nn.Identity()
+            efficientnet.eval()
+
+            transform = T.Compose([
+                T.Resize((224, 224)),
+                T.Grayscale(num_output_channels=3),
+                T.ToTensor(),
+                T.Normalize(mean=[0.485, 0.456, 0.406],
+                             std=[0.229, 0.224, 0.225]),
+            ])
+
+            self.progress.emit("Модели готовы")
+            self.finished.emit(reader, (efficientnet, transform))
+
+        except Exception as e:
+            err = traceback.format_exc()
+            short = _report_error("Загрузка моделей", err)
+            self.error.emit(short)
+
+
+class OCRWorker(QThread):
+    """Runs PaddleOCR on an image path."""
+    finished = pyqtSignal(list)   # list of (char, x_center, y_center, crop_pil, row_index)
+    error = pyqtSignal(str)
+
+    def __init__(self, reader, image_path, parent=None):
+        super().__init__(parent)
+        self.reader = reader
+        self.image_path = image_path
+
+    @staticmethod
+    def _group_rows(lines):
+        """
+        lines: list of (text, x_min, y_min, x_max, y_max).
+        Groups boxes that lie on the same horizontal line into rows.
+        Returns a list of rows (top -> bottom); each row is sorted left -> right.
+        """
+        lines = sorted(lines, key=lambda l: (l[2] + l[4]) / 2)
+        rows = []   # {"items": [...], "yc": float, "h": float}
+        for item in lines:
+            y0, y1 = item[2], item[4]
+            yc, h = (y0 + y1) / 2, max(y1 - y0, 1)
+            if rows and abs(yc - rows[-1]["yc"]) < 0.5 * max(h, rows[-1]["h"]):
+                r = rows[-1]
+                r["items"].append(item)
+                r["yc"] += (yc - r["yc"]) / len(r["items"])
+                r["h"] = max(r["h"], h)
+            else:
+                rows.append({"items": [item], "yc": yc, "h": h})
+        return [sorted(r["items"], key=lambda l: l[1]) for r in rows]
+
+    def run(self):
+        try:
+            # PaddleOCR 3.x / PP-OCRv6: predict() → list of Result objects (one per
+            # image/page). Each Result behaves like a dict with 'rec_texts' (list of
+            # recognized text lines) and 'rec_boxes' (Nx4 axis-aligned [x1,y1,x2,y2]).
+            results = self.reader.predict(self.image_path)
+            img_pil = Image.open(self.image_path).convert("RGB")
+            img_arr = np.array(img_pil)
+
+            characters = []
+            if not results:
+                self.finished.emit(characters)
+                return
+
+            res = results[0]
+            rec_texts = res.get("rec_texts", []) if hasattr(res, "get") else res["rec_texts"]
+            rec_boxes = res.get("rec_boxes", []) if hasattr(res, "get") else res["rec_boxes"]
+
+            # Text boxes found by the detector
+            lines = []
+            for text, box in zip(rec_texts, rec_boxes):
+                if not text.strip():
+                    continue
+                x_min, y_min, x_max, y_max = [int(v) for v in box]
+                lines.append((text, x_min, y_min, x_max, y_max))
+
+            # Group boxes into visual rows (as on the photo), top -> bottom
+            rows = self._group_rows(lines)
+
+            for row_idx, row in enumerate(rows):
+                for text, x_min, y_min, x_max, y_max in row:
+                    # Glyph widths are proportional: CJK = 2 units, digits /
+                    # Latin / punctuation = 1 unit (spaces keep their slot too).
+                    region_w = max(x_max - x_min, 1)
+                    weights  = [char_weight(c) for c in text]
+                    unit     = region_w / max(sum(weights), 1)
+                    offset   = 0.0
+
+                    for ch, wgt in zip(text, weights):
+                        start   = x_min + offset * unit
+                        offset += wgt
+                        end     = x_min + offset * unit
+                        if not is_wanted_char(ch):
+                            continue
+                        cx_start = max(0, int(start))
+                        cx_end   = min(img_arr.shape[1], int(end))
+                        cy_start = max(0, y_min)
+                        cy_end   = min(img_arr.shape[0], y_max)
+
+                        crop     = img_pil.crop((cx_start, cy_start, cx_end, cy_end))
+                        x_center = (cx_start + cx_end) // 2
+                        y_center = (cy_start + cy_end) // 2
+                        characters.append((ch, x_center, y_center, crop, row_idx))
+
+            self.finished.emit(characters)
+        except Exception as e:
+            tb = traceback.format_exc()
+            short = _report_error("OCR текста", tb)
+            self.error.emit(short)
+
+
+class SingleOCRWorker(QThread):
+    """Runs PaddleOCR on a single-character image."""
+    finished = pyqtSignal(str, float)   # (detected_text, confidence)
+    error = pyqtSignal(str)
+
+    def __init__(self, reader, image_path, parent=None):
+        super().__init__(parent)
+        self.reader = reader
+        self.image_path = image_path
+
+    def run(self):
+        try:
+            # PaddleOCR 3.x / PP-OCRv6: predict() → list of Result objects.
+            # Result['rec_texts'] / Result['rec_scores'] line up index-for-index.
+            results = self.reader.predict(self.image_path)
+            if not results:
+                self.finished.emit("", 0.0)
+                return
+
+            res = results[0]
+            rec_texts  = res.get("rec_texts", []) if hasattr(res, "get") else res["rec_texts"]
+            rec_scores = res.get("rec_scores", []) if hasattr(res, "get") else res["rec_scores"]
+
+            if not rec_texts:
+                self.finished.emit("", 0.0)
+                return
+
+            # Берём строку с наибольшей уверенностью
+            best_idx = max(range(len(rec_texts)), key=lambda i: rec_scores[i])
+            raw_text = rec_texts[best_idx].strip()
+            conf     = float(rec_scores[best_idx])
+
+            text = "".join(ch for ch in raw_text if is_wanted_char(ch))
+            if not text:
+                self.finished.emit("", 0.0)
+            else:
+                self.finished.emit(text, conf)
+        except Exception as e:
+            tb = traceback.format_exc()
+            short = _report_error("OCR символа", tb)
+            self.error.emit(short)
+
+
+class HandwritingWorker(QThread):
+    """
+    Computes pairwise handwriting similarity using EfficientNet-B0 features.
+    Also adds stroke-level features from OpenCV for higher accuracy.
+    """
+    finished = pyqtSignal(float, str) 
+    error = pyqtSignal(str)
+
+    def __init__(self, feature_extractor, image_paths, parent=None):
+        super().__init__(parent)
+        self.efficientnet, self.transform = feature_extractor
+        self.image_paths = image_paths
+
+    # ---- helpers ----
+
+    @staticmethod
+    def _stroke_features(path: str) -> np.ndarray:
+        """
+        Extract simple stroke-style features:
+          - mean stroke width (via skeleton)
+          - stroke slant angle (via Hough lines)
+          - ink density
+        Returns a 3-d feature vector.
+        """
+        img = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+
+        if img is None:
+            raise ValueError(f"OpenCV не смог прочитать изображение: {path}")
+        #if img is None:
+        #   return np.zeros(3)
+
+        # Binarise
+        _, bw = cv2.threshold(img, 0, 255,
+                              cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+
+        # Ink density
+        density = bw.mean() / 255.0
+
+        # Stroke width via skeleton → distance transform
+        dist = cv2.distanceTransform(bw, cv2.DIST_L2, 5)
+        mean_stroke_w = float(dist[dist > 0].mean()) if dist[dist > 0].size else 0.0
+
+        # Slant via HoughLinesP on Canny edges
+        edges = cv2.Canny(img, 50, 150)
+        lines = cv2.HoughLinesP(edges, 1, np.pi / 180,
+                                threshold=20, minLineLength=15, maxLineGap=5)
+        angles = []
+        if lines is not None:
+            for line in lines:
+                x1, y1, x2, y2 = line[0]
+                angle = math.degrees(math.atan2(y2 - y1, x2 - x1))
+                angles.append(angle)
+        slant = float(np.mean(angles)) if angles else 0.0
+
+        return np.array([density, mean_stroke_w / 50.0, slant / 90.0])
+
+    def _deep_features(self, path: str) -> np.ndarray:
+        import torch
+        img = Image.open(path).convert("RGB")
+        tensor = self.transform(img).unsqueeze(0)
+        with torch.no_grad():
+            feat = self.efficientnet(tensor)
+        return feat.squeeze().numpy()
+
+    @staticmethod
+    def _cosine(a: np.ndarray, b: np.ndarray) -> float:
+        denom = (np.linalg.norm(a) * np.linalg.norm(b))
+        if denom == 0:
+            return 0.0
+        return float(np.dot(a, b) / denom)
+
+    def run(self):
+        try:
+            paths = self.image_paths
+            n = len(paths)
+
+            # Extract features for each image
+            deep_feats   = [self._deep_features(p)   for p in paths]
+            stroke_feats = [self._stroke_features(p) for p in paths]
+
+            # Pairwise comparisons
+            deep_sims, stroke_sims = [], []
+            for i in range(n):
+                for j in range(i + 1, n):
+                    deep_sims.append(self._cosine(deep_feats[i], deep_feats[j]))
+                    # stroke: use 1 - L2 distance (normalised)
+                    s_dist = np.linalg.norm(stroke_feats[i] - stroke_feats[j])
+                    stroke_sims.append(max(0.0, 1.0 - s_dist))
+
+            deep_mean   = float(np.mean(deep_sims))
+            stroke_mean = float(np.mean(stroke_sims))
+
+            # Weighted combination (deep features are more reliable)
+            combined = 0.75 * deep_mean + 0.25 * stroke_mean
+
+            # Map cosine similarity [−1,1] → probability [0,1]
+            # Empirically: same writer ≈ cos > 0.85, different ≈ cos < 0.65
+            # Use a calibrated sigmoid
+            probability = 1.0 / (1.0 + math.exp(-12.0 * (combined - 0.78)))
+            probability = max(0.0, min(1.0, probability))
+
+            detail = (
+                f"Глубокие признаки (EfficientNet-B0): {deep_mean:.3f}\n"
+                f"Признаки штриха (OpenCV):            {stroke_mean:.3f}\n"
+                f"Взвешенная схожесть:                 {combined:.3f}\n"
+                f"Вероятность одного автора:           {probability * 100:.1f}%"
+            )
+            self.finished.emit(probability, detail)
+
+        except Exception as e:
+            tb = traceback.format_exc()
+            short = _report_error("Сравнение почерка", tb)
+            self.error.emit(short)
+
+
+# ─────────────────────────────────────────────
+#  MAIN WINDOW
+# ─────────────────────────────────────────────
+
+class MainWindow(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Chinese Character Recognition")
+        self.setMinimumSize(1280, 780)
+        self.setStyleSheet(self.global_style())
+
+        # ML models (filled after ModelLoader finishes)
+        self._ocr_reader        = None
+        self._feature_extractor = None
+
+        # Active workers (keep refs to avoid GC)
+        self._active_worker = None
+
+        root = QVBoxLayout()
+
+        # ── Status bar ──
+        self._status_label = QLabel("Загрузка моделей")
+        self._status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._status_label.setWordWrap(True)
+        self._status_label.setStyleSheet("color: #ffd740; font-size: 13px; padding: 4px;")
+        self._progress_bar = QProgressBar()
+        self._progress_bar.setRange(0, 0)    # indeterminate
+        self._progress_bar.setFixedHeight(6)
+        self._progress_bar.setTextVisible(False)
+        root.addWidget(self._status_label)
+        root.addWidget(self._progress_bar)
+
+        # ── Tabs ──
+        self.tabs = QTabWidget()
+        self.tabs.setEnabled(False)   # disabled until models load
+        self.tabs.addTab(self._build_single_tab(), "Один символ")
+        self.tabs.addTab(self._build_text_tab(),   "Фото текста")
+        self.tabs.addTab(self._build_hw_tab(),     "Сравнение почерка(wip)")
+        root.addWidget(self.tabs)
+
+        self.setLayout(root)
+
+        # Start model loading
+        self._loader = ModelLoader()
+        self._loader.progress.connect(self._on_load_progress)
+        self._loader.finished.connect(self._on_models_ready)
+        self._loader.error.connect(self._on_load_error)
+        self._loader.start()
+
+    # ──────────────────────────────────────────
+    # STYLE
+    # ──────────────────────────────────────────
+
+    def global_style(self):
+        return """
+        QWidget {
+            background-color: #1e1e2f;
+            color: #e0e0e0;
+            font-size: 15px;
+        }
+        QTabBar::tab {
+            background: #2c2c3e;
+            padding: 10px 26px;
+            border-radius: 8px;
+            margin: 4px;
+            color: #aaa;
+        }
+        QTabBar::tab:selected { background: #3d5afe; color: white; }
+        QPushButton {
+            background-color: #3d5afe;
+            border-radius: 8px;
+            padding: 9px 14px;
+            color: white;
+        }
+        QPushButton:hover  { background-color: #536dfe; }
+        QPushButton:disabled { background-color: #444; color: #888; }
+        QTextEdit, QListWidget {
+            background-color: #252536;
+            border: 1px solid #3a3a55;
+            border-radius: 10px;
+            padding: 6px;
+        }
+        QScrollArea { border: none; background: transparent; }
+        QProgressBar {
+            background: #2c2c3e;
+            border-radius: 3px;
+        }
+        QProgressBar::chunk { background: #3d5afe; border-radius: 3px; }
+        """
+
+    def _card(self):
+        f = QFrame()
+        f.setStyleSheet(
+            "QFrame { background-color: #252536; border-radius: 14px; padding: 16px; }"
+        )
+        return f
+
+    # ──────────────────────────────────────────
+    # MODEL LOADING CALLBACKS
+    # ──────────────────────────────────────────
+
+    def _on_load_progress(self, msg: str):
+        self._status_label.setText(f"{msg}")
+
+    def _on_models_ready(self, reader, feature_extractor):
+        self._ocr_reader        = reader
+        self._feature_extractor = feature_extractor
+        self._progress_bar.setRange(0, 1)
+        self._progress_bar.setValue(1)
+        self._status_label.setText("Модели загружены")
+        self._status_label.setStyleSheet("color: #69f0ae; font-size: 13px; padding: 4px;")
+        self.tabs.setEnabled(True)
+
+    def _on_load_error(self, msg: str):
+        self._progress_bar.setRange(0, 1)
+        self._status_label.setText(f"Ошибка загрузки: {msg}")
+        self._status_label.setStyleSheet("color: #ff5252; font-size: 13px; padding: 4px;")
+
+    # ──────────────────────────────────────────
+    # TAB 1 — SINGLE CHARACTER
+    # ──────────────────────────────────────────
+
+    def _build_single_tab(self):
+        tab = QWidget()
+        outer = QHBoxLayout()
+
+        card = self._card()
+        lay  = QVBoxLayout()
+
+        btn = QPushButton("Загрузить фото символа")
+        btn.clicked.connect(self._load_single_image)
+
+        self._single_img_lbl = QLabel("Загрузите изображение символа")
+        self._single_img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._single_img_lbl.setMinimumHeight(220)
+        self._single_img_lbl.setStyleSheet(
+            "border: 2px dashed #3d5afe; border-radius: 12px; color: #888;"
+        )
+
+        self._single_status = QLabel("")
+        self._single_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._single_status.setWordWrap(True)
+        self._single_status.setStyleSheet("color: #ffd740; font-size: 13px;")
+
+        self._single_char_big = QLabel("")
+        self._single_char_big.setFont(QFont("Microsoft YaHei", 100))
+        self._single_char_big.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self._single_char_info = QTextEdit()
+        self._single_char_info.setReadOnly(True)
+        self._single_char_info.setPlaceholderText("Здесь появится информация о символе")
+
+        lay.addWidget(btn)
+        lay.addWidget(self._single_img_lbl)
+        lay.addWidget(self._single_status)
+        lay.addWidget(self._single_char_big)
+        lay.addWidget(self._single_char_info)
+        card.setLayout(lay)
+        outer.addWidget(card)
+        tab.setLayout(outer)
+        return tab
+
+    def _load_single_image(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Выберите изображение", "",
+            "Изображения (*.png *.jpg *.jpeg *.bmp *.webp)"
+        )
+        if not path:
+            return
+
+        px = QPixmap(path)
+        self._single_img_lbl.setPixmap(
+            px.scaled(280, 280, Qt.AspectRatioMode.KeepAspectRatio,
+                      Qt.TransformationMode.SmoothTransformation)
+        )
+        self._single_char_big.setText("")
+        self._single_char_info.setText("")
+        self._single_status.setText("Распознавание")
+
+        worker = SingleOCRWorker(self._ocr_reader, path)
+        worker.finished.connect(self._on_single_ocr_done)
+        worker.error.connect(lambda e: self._single_status.setText(f"❌ {e}"))
+        self._active_worker = worker
+        worker.start()
+
+    def _on_single_ocr_done(self, text: str, conf: float):
+        if not text:
+            self._single_status.setText("Символ не распознан")
+            return
+
+        # Show first recognised character prominently
+        #first_char = text[0]
+        #self._single_char_big.setText(first_char)
+
+        from pypinyin import pinyin, Style
+        py_list = pinyin(text, style=Style.TONE)
+        py_str  = " ".join(item[0] for item in py_list)
+
+        # Collect meanings for each character in text
+        meanings = [f"  {ch}  →  {char_meaning(ch)}" for ch in text]
+        meaning_block = "\n".join(meanings)
+
+        self._single_char_info.setText(
+            f"Распознанный текст: {text}\n"
+            f"Пиньинь:  {py_str}\n"
+            f"Уверенность модели: {conf * 100:.1f}%\n\n"
+            f"Значения:\n{meaning_block}"
+        )
+        self._single_status.setText("Готово")
+        self._single_status.setStyleSheet("color: #69f0ae; font-size: 13px;")
+
+    # ──────────────────────────────────────────
+    # TAB 2 — TEXT PAGE
+    # ──────────────────────────────────────────
+
+    def _build_text_tab(self):
+        tab    = QWidget()
+        outer  = QHBoxLayout()
+        left_l = QVBoxLayout()
+
+        btn = QPushButton("Загрузить фото текста")
+        btn.clicked.connect(self._load_text_image)
+
+        self._text_img_lbl = QLabel("Загрузите изображение текста")
+        self._text_img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._text_img_lbl.setMinimumHeight(180)
+        self._text_img_lbl.setStyleSheet(
+            "border: 2px dashed #3d5afe; border-radius: 12px; color: #888;"
+        )
+
+        self._text_status = QLabel("")
+        self._text_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._text_status.setWordWrap(True)
+        self._text_status.setStyleSheet("color: #ffd740; font-size: 13px;")
+
+        self._chars_area   = QScrollArea()
+        self._chars_widget = QWidget()
+        self._chars_layout = QGridLayout()
+        self._chars_layout.setSpacing(4)
+        self._chars_widget.setLayout(self._chars_layout)
+        self._chars_area.setWidget(self._chars_widget)
+        self._chars_area.setWidgetResizable(True)
+
+        left_l.addWidget(btn)
+        left_l.addWidget(self._text_img_lbl)
+        left_l.addWidget(self._text_status)
+        left_l.addWidget(self._chars_area)
+
+        # Info panel
+        info_card = self._card()
+        info_l    = QVBoxLayout()
+
+        self._sel_char_lbl = QLabel("—")
+        self._sel_char_lbl.setFont(QFont("Microsoft YaHei", 72))
+        self._sel_char_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._sel_char_lbl.setMinimumHeight(0)
+
+        self._char_info_te = QTextEdit()
+        self._char_info_te.setReadOnly(True)
+        self._char_info_te.setPlaceholderText("Нажмите на символ, чтобы увидеть информацию")
+
+        # Thumbnail of the cropped character
+        self._crop_lbl = QLabel()
+        self._crop_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._crop_lbl.setFixedHeight(0)
+
+        info_l.addWidget(self._crop_lbl)
+        #info_l.addWidget(self._sel_char_lbl)
+        info_l.addWidget(self._char_info_te)
+        info_card.setLayout(info_l)
+
+        outer.addLayout(left_l, 2)
+        outer.addWidget(info_card, 1)
+        tab.setLayout(outer)
+        return tab
+
+    def _load_text_image(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Выберите изображение", "",
+            "Изображения (*.png *.jpg *.jpeg *.bmp *.webp)"
+        )
+        if not path:
+            return
+
+        px = QPixmap(path)
+        self._text_img_lbl.setPixmap(
+            px.scaled(400, 240, Qt.AspectRatioMode.KeepAspectRatio,
+                      Qt.TransformationMode.SmoothTransformation)
+        )
+        self._text_status.setText("PaddleOCR сегментирует символы")
+
+        # Clear old buttons
+        self._clear_chars()
+
+        worker = OCRWorker(self._ocr_reader, path)
+        worker.finished.connect(self._on_text_ocr_done)
+        worker.error.connect(lambda e: self._text_status.setText(f"❌ {e}"))
+        self._active_worker = worker
+        worker.start()
+
+    def _clear_chars(self):
+        lay = self._chars_layout
+        for i in reversed(range(lay.count())):
+            w = lay.itemAt(i).widget()
+            if w:
+                w.setParent(None)
+                w.deleteLater()
+        for c in range(lay.columnCount()):
+            lay.setColumnStretch(c, 0)
+        for r in range(lay.rowCount()):
+            lay.setRowStretch(r, 0)
+
+    def _on_text_ocr_done(self, characters):
+        """characters: list of (char, x_center, y_center, crop_pil, row_index)"""
+        if not characters:
+            self._text_status.setText("Текст не найден")
+            return
+
+        # Rows top -> bottom, characters left -> right inside a row
+        characters.sort(key=lambda c: (c[4], c[1]))
+
+        # Original row indices may have gaps (rows without CJK chars) — compact them
+        row_map = {r: i for i, r in enumerate(sorted({c[4] for c in characters}))}
+
+        next_col = {}
+        max_col  = 0
+        for ch, xc, yc, crop, row in characters:
+            r   = row_map[row]
+            col = next_col.get(r, 0)
+            next_col[r] = col + 1
+            max_col = max(max_col, col)
+
+            if is_punct(ch):
+                # Punctuation: no button, just the sign itself between buttons
+                lbl = QLabel(ch)
+                lbl.setFixedSize(18, BTN_SIZE)
+                lbl.setFont(QFont("Microsoft YaHei", BTN_FONT))
+                lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                lbl.setStyleSheet(
+                    "background: transparent; color: #e0e0e0; padding: 0;"
+                )
+                self._chars_layout.addWidget(lbl, r, col)
+            else:
+                btn = QPushButton(ch)
+                btn.setFixedSize(BTN_SIZE, BTN_SIZE)
+                btn.setFont(QFont("Microsoft YaHei", BTN_FONT))
+                btn.setStyleSheet("padding: 0;")
+                btn.setToolTip(f"({xc}, {yc})")
+                btn.clicked.connect(
+                    lambda _, c=ch, cr=crop: self._show_char_info(c, cr)
+                )
+                self._chars_layout.addWidget(btn, r, col)
+
+        # Stretch after the last row / column keeps the buttons packed top-left
+        self._chars_layout.setColumnStretch(max_col + 1, 1)
+        self._chars_layout.setRowStretch(len(row_map), 1)
+
+        n_buttons = sum(1 for c in characters if not is_punct(c[0]))
+        self._text_status.setText(
+            f"Найдено символов: {n_buttons} (строк: {len(row_map)})"
+        )
+        self._text_status.setStyleSheet("color: #69f0ae; font-size: 13px;")
+
+    def _show_char_info(self, ch: str, crop: Image.Image):
+        self._sel_char_lbl.setText(ch)
+
+        # Show crop thumbnail
+        try:
+            qimg = self._pil_to_qimage(crop)
+            px   = QPixmap.fromImage(qimg).scaled(
+                80, 80,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation
+            )
+            self._crop_lbl.setPixmap(px)
+        except Exception:
+            self._crop_lbl.clear()
+
+        from pypinyin import pinyin, Style
+        if is_cjk(ch):
+            py_list = pinyin(ch, style=Style.TONE)
+            py_str  = " ".join(item[0] for item in py_list)
+        else:
+            py_str = "—"
+        meaning = char_meaning(ch)
+
+        self._char_info_te.setText(
+            f"Символ:   {ch}\n"
+            f"Пиньинь:  {py_str}\n"
+            f"Значение: {meaning}"
+        )
+
+    # ──────────────────────────────────────────
+    # TAB 3 — HANDWRITING COMPARISON
+    # ──────────────────────────────────────────
+
+    _HW_PLACEHOLDER = "Изображение не выбрано"
+    _HW_VERDICT_DEFAULT = "Выберите 2\nизображения"
+
+    def _build_hw_tab(self):
+        tab    = QWidget()
+        outer  = QHBoxLayout()
+
+        # Exactly two slots: paths + widgets
+        self._hw_paths    = [None, None]
+        self._hw_previews = []
+        self._hw_names    = []
+
+        # Left: two image slots + controls
+        left_c = self._card()
+        left_l = QVBoxLayout()
+
+        slots_l = QHBoxLayout()
+        for idx in range(2):
+            col = QVBoxLayout()
+
+            title = QLabel(f"Изображение {idx + 1}")
+            title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            title.setStyleSheet("font-weight: bold; padding: 0;")
+
+            preview = QLabel(self._HW_PLACEHOLDER)
+            preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            preview.setMinimumSize(250, 200)
+            preview.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                  QSizePolicy.Policy.Expanding)
+            preview.setStyleSheet(
+                "border: 2px dashed #3d5afe; border-radius: 12px; "
+                "color: #888; padding: 4px;"
+            )
+
+            name = QLabel("")
+            name.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            name.setStyleSheet("color: #aaa; font-size: 12px; padding: 0;")
+
+            btn = QPushButton(f"Выбрать изображение {idx + 1}")
+            btn.clicked.connect(lambda _, i=idx: self._hw_pick_image(i))
+
+            col.addWidget(title)
+            col.addWidget(preview, 1)
+            col.addWidget(name)
+            col.addWidget(btn)
+            slots_l.addLayout(col, 1)
+
+            self._hw_previews.append(preview)
+            self._hw_names.append(name)
+
+        clr_btn = QPushButton("Очистить")
+        clr_btn.clicked.connect(self._hw_clear)
+        clr_btn.setStyleSheet(
+            "QPushButton { background: #c62828; } QPushButton:hover { background: #e53935; }"
+        )
+
+        cmp_btn = QPushButton("Сравнить почерк")
+        cmp_btn.clicked.connect(self._hw_compare)
+
+        self._hw_status = QLabel("")
+        self._hw_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._hw_status.setWordWrap(True)
+        self._hw_status.setStyleSheet("color: #ffd740; font-size: 13px;")
+
+        left_l.addLayout(slots_l, 1)
+        left_l.addWidget(clr_btn)
+        left_l.addWidget(cmp_btn)
+        left_l.addWidget(self._hw_status)
+        left_c.setLayout(left_l)
+
+        # Right: result panel
+        right_c = self._card()
+        right_l = QVBoxLayout()
+
+        self._hw_verdict = QLabel(self._HW_VERDICT_DEFAULT)
+        self._hw_verdict.setFont(QFont("Arial", 22, QFont.Weight.Bold))
+        self._hw_verdict.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._hw_verdict.setWordWrap(True)
+
+        self._hw_prob_bar = QProgressBar()
+        self._hw_prob_bar.setRange(0, 100)
+        self._hw_prob_bar.setValue(0)
+        self._hw_prob_bar.setFixedHeight(22)
+        self._hw_prob_bar.setFormat("%v%")
+
+        self._hw_detail = QTextEdit()
+        self._hw_detail.setReadOnly(True)
+        self._hw_detail.setPlaceholderText("Детали сравнения появятся здесь…")
+
+        right_l.addWidget(self._hw_verdict)
+        right_l.addSpacing(10)
+        right_l.addWidget(QLabel("Вероятность одного автора:"))
+        right_l.addWidget(self._hw_prob_bar)
+        right_l.addSpacing(10)
+        right_l.addWidget(QLabel("Подробности:"))
+        right_l.addWidget(self._hw_detail)
+        right_c.setLayout(right_l)
+
+        outer.addWidget(left_c, 3)
+        outer.addWidget(right_c, 2)
+        tab.setLayout(outer)
+        return tab
+
+    def _hw_reset_result(self):
+        self._hw_verdict.setText(self._HW_VERDICT_DEFAULT)
+        self._hw_verdict.setStyleSheet("")
+        self._hw_detail.clear()
+        self._hw_prob_bar.setValue(0)
+
+    def _hw_pick_image(self, idx: int):
+        path, _ = QFileDialog.getOpenFileName(
+            self, f"Выберите изображение {idx + 1}", "",
+            "Изображения (*.png *.jpg *.jpeg *.bmp *.webp)"
+        )
+        if not path:
+            return
+
+        px = QPixmap(path)
+        if px.isNull():
+            self._hw_status.setText("❌ Не удалось открыть изображение")
+            self._hw_status.setStyleSheet("color: #ff5252; font-size: 13px;")
+            return
+
+        other = self._hw_paths[1 - idx]
+        if other and os.path.abspath(other) == os.path.abspath(path):
+            self._hw_status.setText("Выберите два разных изображения")
+            self._hw_status.setStyleSheet("color: #ffd740; font-size: 13px;")
+            return
+
+        self._hw_paths[idx] = path
+        self._hw_previews[idx].setPixmap(
+            px.scaled(300, 190, Qt.AspectRatioMode.KeepAspectRatio,
+                      Qt.TransformationMode.SmoothTransformation)
+        )
+        name = os.path.basename(path)
+        self._hw_names[idx].setText(
+            self._hw_names[idx].fontMetrics().elidedText(
+                name, Qt.TextElideMode.ElideMiddle, 300)
+        )
+        self._hw_names[idx].setToolTip(path)
+
+        self._hw_reset_result()
+        self._hw_status.setStyleSheet("color: #ffd740; font-size: 13px;")
+        if all(self._hw_paths):
+            self._hw_status.setText("Оба изображения выбраны — можно сравнивать")
+        else:
+            self._hw_status.setText("Выберите второе изображение")
+
+    def _hw_clear(self):
+        self._hw_paths = [None, None]
+        for preview, name in zip(self._hw_previews, self._hw_names):
+            preview.clear()
+            preview.setText(self._HW_PLACEHOLDER)
+            name.setText("")
+            name.setToolTip("")
+        self._hw_reset_result()
+        self._hw_status.setText("")
+
+    def _hw_compare(self):
+        if not all(self._hw_paths):
+            self._hw_status.setStyleSheet("color: #ffd740; font-size: 13px;")
+            self._hw_status.setText("Нужно выбрать ровно 2 изображения")
+            return
+
+        paths = list(self._hw_paths)
+        self._hw_status.setStyleSheet("color: #ffd740; font-size: 13px;")
+        self._hw_status.setText("Анализ почерка")
+        self._hw_verdict.setText("…")
+        self._hw_verdict.setStyleSheet("")
+
+        worker = HandwritingWorker(self._feature_extractor, paths)
+        worker.finished.connect(self._on_hw_done)
+        worker.error.connect(lambda e: self._hw_status.setText(f"❌ {e}"))
+        self._active_worker = worker
+        worker.start()
+
+    def _on_hw_done(self, prob: float, detail: str):
+        pct = int(prob * 100)
+        self._hw_prob_bar.setValue(pct)
+
+        if prob >= 0.75:
+            verdict = f"Вероятно один автор\n({pct}%)"
+            color   = "#69f0ae"
+        elif prob >= 0.45:
+            verdict = f"Неоднозначно\n({pct}%)"
+            color   = "#ffd740"
+        else:
+            verdict = f"Вероятно разные авторы\n({pct}%)"
+            color   = "#ff5252"
+
+        self._hw_verdict.setText(verdict)
+        self._hw_verdict.setStyleSheet(f"color: {color};")
+        self._hw_detail.setText(detail)
+        self._hw_status.setText("Анализ завершён")
+        self._hw_status.setStyleSheet("color: #69f0ae; font-size: 13px;")
+
+    # ──────────────────────────────────────────
+    # UTILS
+    # ──────────────────────────────────────────
+
+    @staticmethod
+    def _pil_to_qimage(pil_img: Image.Image) -> QImage:
+        pil_img = pil_img.convert("RGBA")
+        data    = pil_img.tobytes("raw", "RGBA")
+        return QImage(data, pil_img.width, pil_img.height,
+                      QImage.Format.Format_RGBA8888)
+
+
+# ─────────────────────────────────────────────
+#  ENTRY POINT
+# ─────────────────────────────────────────────
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    window = MainWindow()
+    window.show()
+    sys.exit(app.exec())
