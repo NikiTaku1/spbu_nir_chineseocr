@@ -28,7 +28,7 @@ import logging
 os.environ["GLOG_minloglevel"] = "3"
 logging.getLogger("ppocr").setLevel(logging.ERROR)
 
-DATASET_DIR = r"D:\uni\nir\code\img_samples\casia\Test"
+DATASET_DIR = r"D:\uni\aaa_nir\code\multi_model_test\CASIA-HWDB_Test\Test"
 LOG_PATH    = os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_results.log")
 IMG_EXTS    = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff"}
 
